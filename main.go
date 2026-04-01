@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"flag"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"os/signal"
 	"syscall"
@@ -25,28 +28,62 @@ func main() {
 }
 
 func run(ctx context.Context, cancel context.CancelFunc, httpPort int, dataDir string) int {
-	st, err := store.New(dataDir)
+	logger, onClose, err := initializeLogger()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to create store: %v\n", err)
+		fmt.Fprintf(os.Stderr, "failed to initialize logger: %v\n", err)
 		return 1
 	}
-	s := newServer(*st, httpPort, cancel)
+	defer func() {
+		if err := onClose(); err != nil {
+			fmt.Fprintf(os.Stderr, "failed to close logger: %v\n", err)
+		}
+	}()
+
+	st, err := store.New(dataDir, logger)
+	if err != nil {
+		logger.Printf("failed to create store: %v\n", err)
+		return 1
+	}
+	s := newServer(*st, httpPort, logger, cancel)
 	var serverErr error
 	go func() {
-		serverErr = s.start()
+		serverErr = s.start(logger)
 	}()
 
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := s.shutdown(shutdownCtx); err != nil {
-		fmt.Fprintf(os.Stderr, "failed to shutdown server: %v\n", err)
+	if err := s.shutdown(shutdownCtx, logger); err != nil {
+		logger.Printf("failed to shutdown server: %v\n", err)
 		return 1
 	}
 	if serverErr != nil {
-		fmt.Fprintf(os.Stderr, "server error: %v\n", serverErr)
+		logger.Printf("server error: %v\n", serverErr)
 		return 1
 	}
 	return 0
+}
+
+type closeFunc func() error
+
+func initializeLogger() (*log.Logger, closeFunc, error) {
+	logFile, ok := os.LookupEnv("LINKO_LOG_FILE")
+	if !ok {
+		return log.New(os.Stderr, "", log.LstdFlags), func() error { return nil }, nil
+	}
+
+	file, err := os.OpenFile(logFile, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to open log file: %w", err)
+	}
+
+	bufferedFile := bufio.NewWriterSize(file, 8192)
+	multiWriter := io.MultiWriter(os.Stderr, bufferedFile)
+	return log.New(multiWriter, "", log.LstdFlags), func() error {
+		if err := bufferedFile.Flush(); err != nil {
+			return fmt.Errorf("failed to flush log buffer: %w", err)
+		}
+		return file.Close()
+	}, nil
 }
